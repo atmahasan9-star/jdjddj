@@ -1,0 +1,161 @@
+diff --git a/bsd/dev/bergamota_board.h b/bsd/dev/bergamota_board.h
+--- a/bsd/dev/bergamota_board.h
++++ b/bsd/dev/bergamota_board.h
+@@ -40,11 +40,31 @@
+ static inline bool
+ bergamota_board_beryllium(void)
+ {
+ 	static int cached = -1;
+ 	if (cached < 0) {
+ 		cached = bergamota_board_is("xiaomi,beryllium") ? 1 : 0;
+ 	}
+ 	return cached == 1;
+ }
+ 
++/*
++ * Redmi Note 8 (ginkgo, SM6125/SDM665, Adreno 610, 1080x2340, eMMC).
++ * NOT a beryllium alias and NOT sweet: RAM base 0x40000000, FB
++ * 0x5c000000, GIC 0x0f200000/0x0f300000, DWC3 0x04e00000, SPMI
++ * 0x01c40000, GCC 0x01400000, SMMU 0x0c600000, MDP 0x05e00000,
++ * eMMC SDHCI 0x04744000. Every sweet/beryllium MMIO path must be
++ * explicitly gated off for ginkgo until re-derived (v1: touch,
++ * charger writes, GPU A610, WLAN/BT, cpufreq, MDP flip, WLED,
++ * watchdog, USB gadget and UFS root are all OFF; no eMMC driver yet).
++ */
++static inline bool
++bergamota_board_ginkgo(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		cached = bergamota_board_is("xiaomi,ginkgo") ? 1 : 0;
++	}
++	return cached == 1;
++}
++
+ #endif /* _BERGAMOTA_BOARD_H_ */
+diff --git a/osfmk/arm64/bergamota_early.c b/osfmk/arm64/bergamota_early.c
+--- a/osfmk/arm64/bergamota_early.c
++++ b/osfmk/arm64/bergamota_early.c
+@@ -20,2 +20,7 @@
+ static unsigned int early_width = 1080u, early_height = 2400u, early_stride = 4320u / 4;
+ static uint64_t early_off;
++/* No panel writes until set_video validates a mapped splash block.
++ * ginkgo FB 0x5c000000 spans two 32MB blocks and overlaps the RAM
++ * window block, so v1 early console is log-only there (fbcon/IOMFB
++ * map the real FB later); never draw at the sweet 0x9c000000 default. */
++static unsigned int early_no_fb = 1;
+@@ -58,4 +58,7 @@
+ static void
+ bergamota_early_draw(char c)
+ {
++	if (early_no_fb) {
++		return;
++	}
+ 	if (!early_started) {
+@@ -190,13 +190,24 @@
+ void
+ bergamota_early_set_video(uint64_t pa, uint64_t width, uint64_t height, uint64_t rowbytes)
+ {
+-	if (pa < EARLY_BLOCK_PA || width == 0 || height <= 32 || rowbytes < width * 4 ||
+-	    pa + height * rowbytes > EARLY_BLOCK_PA + EARLY_BLOCK_SIZE) {
+-		return; /* keep the sweet default */
+-	}
+-	early_off = pa - EARLY_BLOCK_PA;
++	if (width == 0 || height <= 32 || rowbytes < width * 4) {
++		return;
++	}
++	if (pa >= EARLY_BLOCK_PA &&
++	    pa + height * rowbytes <= EARLY_BLOCK_PA + EARLY_BLOCK_SIZE) {
++		/* sweet 0x9c000000 1080x2400 / beryllium 0x9d400000 1080x2246 */
++		early_off = pa - EARLY_BLOCK_PA;
++		early_no_fb = 0;
++	} else if (pa >= 0x4000000ull && pa < 0x66000000ull &&
++	    pa + height * rowbytes <= 0x66000000ull) {
++		/* ginkgo 0x5c000000 1080x2340: log-only early console (above) */
++		early_off = 0;
++		early_no_fb = 1;
++	} else {
++		return;
++	}
+ 	early_width = (unsigned int)width;
+ 	early_height = (unsigned int)height;
+ 	early_stride = (unsigned int)(rowbytes / 4);
+ 	early_fb = (volatile uint32_t *)(uintptr_t)pa; /* bootstrap V=P */
+ }
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -472,24 +472,7 @@
+ 	mov		x20, x0
+ 	mov		x21, #0
+ 
+-#if defined(BERGAMOTA)
+-	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+-	MOV64	x0, (0x9c000000 + 2368 * 4320)
+-	mov		w1, #-1
+-	mov		x2, #32
+-	mov		x4, #4320
+-Lbergamota_mark_row:
+-	mov		x3, #64
+-	mov		x5, x0
+-Lbergamota_mark_pixel:
+-	str		w1, [x5], #4
+-	subs	x3, x3, #1
+-	b.ne	Lbergamota_mark_pixel
+-	add		x0, x0, x4
+-	subs	x2, x2, #1
+-	b.ne	Lbergamota_mark_row
+-	dsb		sy
+-#endif
+-
++/* Stage-0 splash band removed: 0x9c000000 is RAM on ginkgo (SM6125),
++ * and the board is not known this early. First mark is arm_init. */
+ 
+ 	// Set low reset vector before attempting any loads
+diff --git a/iokit/Kernel/arm/BergamotaCPU.cpp b/iokit/Kernel/arm/BergamotaCPU.cpp
+--- a/iokit/Kernel/arm/BergamotaCPU.cpp
++++ b/iokit/Kernel/arm/BergamotaCPU.cpp
+@@ -73,9 +73,12 @@
+ 	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+ 		return false;
+ 	}
+-	/* MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A76 */
+-	if (cpu->phys_id > 0x700 || (cpu->phys_id & 0xff) != 0 ||
++	/* sweet/beryllium: MPIDR Aff1 = core (0x000-0x700 step 0x100).
++	 * ginkgo SM6125: Aff1 = cluster, Aff0 = core: A53 0,1,2,3 and
++	 * A73 0x100,0x101,0x102,0x103 (Kryo 260, ARMv8.0, no LSE/FP16). */
++	if (!((cpu->phys_id <= 0x700 && (cpu->phys_id & 0xff) == 0) ||
++	      cpu->phys_id <= 3 || (cpu->phys_id >= 0x100 && cpu->phys_id <= 0x103)) ||
+ 	    topology->num_cpus > BERGAMOTA_SMP_MAX_CPUS) {
+ 		panic("BERGAMOTA CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+ 	}
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1269,5 +1269,6 @@
+ #if defined(BERGAMOTA)
+-		/* Aff1 encodes the core on SM7150, not an Apple cluster ID. */
++		/* Aff1 = core on SM7150/SDM845, cluster on SM6125 (ginkgo):
++		 * the logical id is the cluster-core id on both layouts. */
+ 		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", 0);
+-		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", cpu->phys_id >> 8);
++		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", (int)cpu->cpu_id);
+ #else
+diff --git a/bsd/dev/bergamota_ufs.c b/bsd/dev/bergamota_ufs.c
+--- a/bsd/dev/bergamota_ufs.c
++++ b/bsd/dev/bergamota_ufs.c
+@@ -540,9 +540,13 @@
+ int
+ bergamota_ufs_rootdev(dev_t *dev)
+ {
++	if (bergamota_board_ginkgo()) {
++		printf("BERGAMOTA GINKGO: eMMC (SDHCI 0x04744000), no UFS; root driver not yet implemented, sweet SPMI/USB/touch drivers stay off\n");
++		return ENXIO;
++	}
+ 	if (!su.ready) {
+ 		int error = bergamota_ufs_init();
+ 		if (error) {
+ 			return error;
+ 		}
+ 	}
